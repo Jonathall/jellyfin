@@ -29,6 +29,30 @@ namespace MediaBrowser.Controller.Library
         /// </summary>
         Guid ChannelId { get; set; }
 
+        /// <summary>
+        /// Gets the time the stream was opened.
+        /// </summary>
+        DateTime DateOpened { get; }
+
+        /// <summary>
+        /// Gets the last time a consumer actually consumed this stream
+        /// (connected to it or read from it). Used to detect streams that
+        /// are still pulling from the tuner although nobody is watching.
+        /// </summary>
+        DateTime LastConsumerActivityUtc { get; }
+
+        /// <summary>
+        /// Gets or sets the number of active recordings holding this stream.
+        /// A recording consumes the stream without a playing session, so
+        /// orphan cleanup must never close a stream while this is non-zero.
+        /// </summary>
+        int RecordingConsumerCount { get; set; }
+
+        /// <summary>
+        /// Records that a consumer is actively consuming this stream.
+        /// </summary>
+        void NoteConsumerActivity();
+
         Task Open(CancellationToken openCancellationToken);
 
         Task Close();
