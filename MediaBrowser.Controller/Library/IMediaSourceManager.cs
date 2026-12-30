@@ -146,5 +146,21 @@ namespace MediaBrowser.Controller.Library
         /// <param name="channelId">The channel id.</param>
         /// <returns>The open streams held for the channel.</returns>
         IReadOnlyList<ILiveStream> GetLiveStreams(Guid channelId);
+
+        /// <summary>
+        /// Gets all currently open live streams, keyed by live stream id.
+        /// </summary>
+        /// <returns>The open live streams.</returns>
+        IReadOnlyDictionary<string, ILiveStream> GetOpenLiveStreams();
+
+        /// <summary>
+        /// Closes a live stream regardless of its consumer count.
+        /// Used to reclaim streams that are still pulling from the tuner
+        /// although no consumer remains; the regular
+        /// <see cref="CloseLiveStream"/> only releases one consumer.
+        /// </summary>
+        /// <param name="id">The live stream identifier.</param>
+        /// <returns>Task.</returns>
+        Task ForceCloseLiveStream(string id);
     }
 }
