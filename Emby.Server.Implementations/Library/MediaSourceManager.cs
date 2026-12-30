@@ -1029,6 +1029,32 @@ namespace Emby.Server.Implementations.Library
             }
         }
 
+        /// <inheritdoc />
+        public IReadOnlyDictionary<string, ILiveStream> GetOpenLiveStreams()
+        {
+            return new Dictionary<string, ILiveStream>(_openStreams, StringComparer.OrdinalIgnoreCase);
+        }
+
+        /// <inheritdoc />
+        public async Task ForceCloseLiveStream(string id)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(id);
+
+            using (await _liveStreamLocker.LockAsync().ConfigureAwait(false))
+            {
+                if (_openStreams.TryRemove(id, out ILiveStream liveStream))
+                {
+                    _logger.LogInformation(
+                        "Force closing live stream {0} with consumer count {1}",
+                        id,
+                        liveStream.ConsumerCount);
+
+                    await liveStream.Close().ConfigureAwait(false);
+                    _logger.LogInformation("Live stream {0} closed successfully", id);
+                }
+            }
+        }
+
         private (IMediaSourceProvider MediaSourceProvider, string KeyId) GetProvider(string key)
         {
             ArgumentException.ThrowIfNullOrEmpty(key);
