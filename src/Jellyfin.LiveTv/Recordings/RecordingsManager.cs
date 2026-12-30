@@ -332,6 +332,15 @@ public sealed class RecordingsManager : IRecordingsManager, IDisposable
                 mediaStreamInfo = liveStreamResponse.Item1.MediaSource;
                 liveStreamId = mediaStreamInfo.LiveStreamId;
                 directStreamProvider = liveStreamResponse.Item2;
+
+                // A recording holds the stream without a playing session.
+                // Mark it so orphaned-stream cleanup never closes a stream
+                // that an active recording is consuming.
+                var heldStream = _mediaSourceManager.GetLiveStreamInfo(liveStreamId);
+                if (heldStream is not null)
+                {
+                    heldStream.RecordingConsumerCount++;
+                }
             }
 
             using var recorder = GetRecorder(mediaStreamInfo);
@@ -385,6 +394,12 @@ public sealed class RecordingsManager : IRecordingsManager, IDisposable
 
         if (!string.IsNullOrWhiteSpace(liveStreamId))
         {
+            var heldStream = _mediaSourceManager.GetLiveStreamInfo(liveStreamId);
+            if (heldStream is not null && heldStream.RecordingConsumerCount > 0)
+            {
+                heldStream.RecordingConsumerCount--;
+            }
+
             try
             {
                 await _mediaSourceManager.CloseLiveStream(liveStreamId).ConfigureAwait(false);
