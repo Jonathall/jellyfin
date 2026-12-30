@@ -69,8 +69,25 @@ namespace Emby.Server.Implementations.Session
         private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _activeLiveStreamSessions
             = new(StringComparer.OrdinalIgnoreCase);
 
+        // How often open live streams are reconciled against actual
+        // consumption. Matches the inactive-session check cadence.
+        private static readonly TimeSpan LiveStreamReconciliationInterval = TimeSpan.FromMinutes(1);
+
+        // A live stream is only considered orphaned once it has been open
+        // this long with no consumer activity and no session playing it.
+        // Tune-in legitimately shows nothing playing for a few seconds
+        // (open, buffer, then PlaybackStart), and a viewer who vanishes
+        // without reporting a stop must not hold the tuner indefinitely.
+        // Three minutes is generous headroom over any tune-in/buffering
+        // window, while bounding the worst case for an abandoned stream
+        // to a few minutes of tuner time instead of until the next
+        // server restart — which matters when the upstream provider
+        // caps concurrent connections.
+        private static readonly TimeSpan OrphanedLiveStreamGracePeriod = TimeSpan.FromMinutes(3);
+
         private Timer _idleTimer;
         private Timer _inactiveTimer;
+        private Timer _liveStreamReconciliationTimer;
 
         private DtoOptions _itemInfoDtoOptions;
         private bool _disposed;
@@ -121,6 +138,16 @@ namespace Emby.Server.Implementations.Session
             _shutdownCallback = hostApplicationLifetime.ApplicationStopping.Register(OnApplicationStopping);
 
             _deviceManager.DeviceOptionsUpdated += OnDeviceManagerDeviceOptionsUpdated;
+
+            // Unlike the idle/inactive checks, this timer must also run
+            // when nothing is playing: an orphaned live stream is exactly
+            // the state where no session reports playback anymore. The
+            // sweep is a no-op while no live stream is open.
+            _liveStreamReconciliationTimer = new Timer(
+                CheckForOrphanedLiveStreams,
+                null,
+                LiveStreamReconciliationInterval,
+                LiveStreamReconciliationInterval);
         }
 
         /// <summary>
@@ -660,6 +687,10 @@ namespace Emby.Server.Implementations.Session
                             ItemId = session.NowPlayingItem is null ? Guid.Empty : session.NowPlayingItem.Id,
                             SessionId = session.Id,
                             MediaSourceId = session.PlayState?.MediaSourceId,
+                            // Without the live stream id, OnPlaybackStopped
+                            // clears the now-playing state but never releases
+                            // the tuner stream, orphaning it until restart.
+                            LiveStreamId = session.PlayState?.LiveStreamId,
                             PositionTicks = session.LastPlaybackCheckInPositionTicks
                         }).ConfigureAwait(false);
                     }
@@ -710,6 +741,108 @@ namespace Emby.Server.Implementations.Session
             if (!playingSessions)
             {
                 StopInactiveCheckTimer();
+            }
+        }
+
+        private async void CheckForOrphanedLiveStreams(object state)
+        {
+            try
+            {
+                await ReconcileOrphanedLiveStreamsAsync(DateTime.UtcNow).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error reconciling orphaned live streams");
+            }
+        }
+
+        /// <summary>
+        /// Reconciles open live streams against actual consumption and
+        /// force-closes the ones nobody is consuming anymore.
+        /// </summary>
+        /// <remarks>
+        /// A shared live stream keeps pulling from the tuner until
+        /// <see cref="ILiveStream.Close"/> is called, and every regular
+        /// close path depends on a client report (playback stopped, socket
+        /// drop with the play state intact, transcode job end). A client
+        /// that vanishes without reporting leaves the stream open forever:
+        /// the dashboard correctly shows nothing streaming while the tuner
+        /// connection stays up. Session lifetime is not a reliable control
+        /// signal for this either, since sessions linger long after the
+        /// client is gone. This sweep therefore trusts consumption only:
+        /// a stream is orphaned when no session is playing it, no recording
+        /// holds it, and no consumer has read from it within the grace
+        /// period.
+        /// </remarks>
+        /// <param name="utcNow">The current time, passed in for testability.</param>
+        /// <returns>Task.</returns>
+        internal async Task ReconcileOrphanedLiveStreamsAsync(DateTime utcNow)
+        {
+            var openStreams = _mediaSourceManager.GetOpenLiveStreams();
+            if (openStreams is null || openStreams.Count == 0)
+            {
+                return;
+            }
+
+            // What the dashboard knows: sessions actually playing a stream.
+            var consumedStreamIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var session in Sessions)
+            {
+                if (session.NowPlayingItem is not null
+                    && !string.IsNullOrEmpty(session.PlayState?.LiveStreamId))
+                {
+                    consumedStreamIds.Add(session.PlayState.LiveStreamId);
+                }
+            }
+
+            foreach (var (liveStreamId, liveStream) in openStreams)
+            {
+                if (consumedStreamIds.Contains(liveStreamId))
+                {
+                    continue;
+                }
+
+                // A recording consumes without a playing session.
+                if (liveStream.RecordingConsumerCount > 0)
+                {
+                    continue;
+                }
+
+                // Tune-in grace: between opening the stream and the client
+                // reporting playback, nothing legitimately shows as playing.
+                if (utcNow - liveStream.DateOpened < OrphanedLiveStreamGracePeriod)
+                {
+                    continue;
+                }
+
+                // Real consumption: a consumer connected or read recently.
+                // This covers consumers the session view cannot see, such
+                // as a direct-stream client that never reported playback.
+                if (utcNow - liveStream.LastConsumerActivityUtc < OrphanedLiveStreamGracePeriod)
+                {
+                    continue;
+                }
+
+                _logger.LogWarning(
+                    "Closing orphaned live stream {LiveStreamId} (channel {ChannelId}, consumer count {ConsumerCount}): "
+                    + "no session is playing it, no recording holds it, and no consumer activity for {IdleMinutes} minutes",
+                    liveStreamId,
+                    liveStream.ChannelId,
+                    liveStream.ConsumerCount,
+                    (utcNow - liveStream.LastConsumerActivityUtc).TotalMinutes);
+
+                // Drop any stale session mapping left behind for this
+                // stream so it cannot mask a future stream with the same id.
+                _activeLiveStreamSessions.TryRemove(liveStreamId, out _);
+
+                try
+                {
+                    await _mediaSourceManager.ForceCloseLiveStream(liveStreamId).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Error closing orphaned live stream {LiveStreamId}", liveStreamId);
+                }
             }
         }
 
@@ -2293,6 +2426,12 @@ namespace Emby.Server.Implementations.Session
             {
                 await _inactiveTimer.DisposeAsync().ConfigureAwait(false);
                 _inactiveTimer = null;
+            }
+
+            if (_liveStreamReconciliationTimer is not null)
+            {
+                await _liveStreamReconciliationTimer.DisposeAsync().ConfigureAwait(false);
+                _liveStreamReconciliationTimer = null;
             }
 
             await _shutdownCallback.DisposeAsync().ConfigureAwait(false);
