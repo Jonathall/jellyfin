@@ -24,6 +24,8 @@ namespace Jellyfin.LiveTv.IO
             _closeFn = closeFn;
             ConsumerCount = 1;
             UniqueId = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+            DateOpened = DateTime.UtcNow;
+            LastConsumerActivityUtc = DateOpened;
         }
 
         public int ConsumerCount { get; set; }
@@ -39,6 +41,17 @@ namespace Jellyfin.LiveTv.IO
         public MediaSourceInfo MediaSource { get; set; }
 
         public string UniqueId { get; }
+
+        public DateTime DateOpened { get; }
+
+        public DateTime LastConsumerActivityUtc { get; private set; }
+
+        public int RecordingConsumerCount { get; set; }
+
+        public void NoteConsumerActivity()
+        {
+            LastConsumerActivityUtc = DateTime.UtcNow;
+        }
 
         public Task Close()
         {
