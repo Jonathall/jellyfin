@@ -470,6 +470,7 @@ namespace Jellyfin.LiveTv
             if (result is not null && result.EnableStreamSharing)
             {
                 result.ConsumerCount++;
+                result.NoteConsumerActivity();
 
                 _logger.LogInformation("Live stream {0} consumer count is now {1}", streamId, result.ConsumerCount);
 
