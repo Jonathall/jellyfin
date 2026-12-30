@@ -45,6 +45,8 @@ namespace Jellyfin.LiveTv.TunerHosts
             StreamHelper = streamHelper;
 
             ConsumerCount = 1;
+            DateOpened = DateTime.UtcNow;
+            LastConsumerActivityUtc = DateOpened;
             SetTempFilePath("ts");
         }
 
@@ -75,6 +77,15 @@ namespace Jellyfin.LiveTv.TunerHosts
         public Guid ChannelId { get; set; }
 
         public DateTime DateOpened { get; protected set; }
+
+        public DateTime LastConsumerActivityUtc { get; private set; }
+
+        public int RecordingConsumerCount { get; set; }
+
+        public void NoteConsumerActivity()
+        {
+            LastConsumerActivityUtc = DateTime.UtcNow;
+        }
 
         protected void SetTempFilePath(string extension)
         {
@@ -112,7 +123,12 @@ namespace Jellyfin.LiveTv.TunerHosts
                 TrySeek(stream, -20000);
             }
 
-            return stream;
+            NoteConsumerActivity();
+
+            // Wrap the file stream so ongoing reads keep the consumer
+            // activity timestamp fresh. A consumer that connected long ago
+            // and is still reading must not look like an orphan.
+            return new ConsumerActivityStream(stream, this);
         }
 
         /// <inheritdoc />
@@ -172,6 +188,114 @@ namespace Jellyfin.LiveTv.TunerHosts
             catch (Exception ex)
             {
                 Logger.LogError(ex, "Error seeking stream");
+            }
+        }
+
+        /// <summary>
+        /// Delegating stream that reports consumer activity to the owning
+        /// live stream as data is read, throttled so the read path stays
+        /// cheap. Everything else is forwarded untouched.
+        /// </summary>
+        private sealed class ConsumerActivityStream : Stream
+        {
+            // Reads happen many times per second while streaming; the
+            // orphan check only needs minute-level freshness.
+            private static readonly TimeSpan ActivityReportInterval = TimeSpan.FromSeconds(30);
+
+            private readonly Stream _inner;
+            private readonly LiveStream _owner;
+            private DateTime _lastReportedUtc = DateTime.MinValue;
+
+            public ConsumerActivityStream(Stream inner, LiveStream owner)
+            {
+                _inner = inner;
+                _owner = owner;
+            }
+
+            public override bool CanRead => _inner.CanRead;
+
+            public override bool CanSeek => _inner.CanSeek;
+
+            public override bool CanWrite => _inner.CanWrite;
+
+            public override long Length => _inner.Length;
+
+            public override long Position
+            {
+                get => _inner.Position;
+                set => _inner.Position = value;
+            }
+
+            public override void Flush() => _inner.Flush();
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                var read = _inner.Read(buffer, offset, count);
+                if (read > 0)
+                {
+                    ReportActivity();
+                }
+
+                return read;
+            }
+
+            public override int Read(Span<byte> buffer)
+            {
+                var read = _inner.Read(buffer);
+                if (read > 0)
+                {
+                    ReportActivity();
+                }
+
+                return read;
+            }
+
+            public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                var read = await _inner.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+                if (read > 0)
+                {
+                    ReportActivity();
+                }
+
+                return read;
+            }
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                var read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (read > 0)
+                {
+                    ReportActivity();
+                }
+
+                return read;
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+
+            public override void SetLength(long value) => _inner.SetLength(value);
+
+            public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _inner.Dispose();
+                }
+
+                base.Dispose(disposing);
+            }
+
+            private void ReportActivity()
+            {
+                var now = DateTime.UtcNow;
+                if (now - _lastReportedUtc >= ActivityReportInterval)
+                {
+                    _lastReportedUtc = now;
+                    _owner.NoteConsumerActivity();
+                }
             }
         }
     }
