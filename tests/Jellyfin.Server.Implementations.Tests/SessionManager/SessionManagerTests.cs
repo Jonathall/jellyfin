@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data;
@@ -13,6 +14,7 @@ using MediaBrowser.Controller.Events;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
 using MediaBrowser.Controller.Session;
+using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Session;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -217,7 +219,106 @@ public class SessionManagerTests
         Assert.Throws<SecurityException>(() => sessionManager.ReportCapabilities(attackerSession.Id, victimSession.Id, new ClientCapabilities()));
     }
 
+    [Fact]
+    public async Task ReconcileOrphanedLiveStreams_ForceClosesStreamWithNoConsumer()
+    {
+        var utcNow = new DateTime(2026, 12, 30, 16, 0, 0, DateTimeKind.Utc);
+        var mediaSourceManager = CreateMediaSourceManagerWithOpenStream(
+            "live-stream-1",
+            CreateLiveStream(utcNow.AddHours(-2), utcNow.AddHours(-2)));
+        await using var sessionManager = CreateSessionManager(mediaSourceManager.Object);
+
+        await sessionManager.ReconcileOrphanedLiveStreamsAsync(utcNow);
+
+        mediaSourceManager.Verify(m => m.ForceCloseLiveStream("live-stream-1"), Times.Once);
+    }
+
+    [Fact]
+    public async Task ReconcileOrphanedLiveStreams_KeepsStreamPlayedBySession()
+    {
+        var utcNow = new DateTime(2026, 12, 30, 16, 0, 0, DateTimeKind.Utc);
+        var mediaSourceManager = CreateMediaSourceManagerWithOpenStream(
+            "live-stream-1",
+            CreateLiveStream(utcNow.AddHours(-2), utcNow.AddHours(-2)));
+        var user = new User("user", "default", "default");
+        await using var sessionManager = CreateSessionManager(mediaSourceManager.Object, user);
+
+        var session = await LogSessionActivity(sessionManager, user);
+        session.NowPlayingItem = new BaseItemDto();
+        session.PlayState.LiveStreamId = "live-stream-1";
+
+        await sessionManager.ReconcileOrphanedLiveStreamsAsync(utcNow);
+
+        mediaSourceManager.Verify(m => m.ForceCloseLiveStream(It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ReconcileOrphanedLiveStreams_KeepsStreamWithinTuneInGracePeriod()
+    {
+        var utcNow = new DateTime(2026, 12, 30, 16, 0, 0, DateTimeKind.Utc);
+        var mediaSourceManager = CreateMediaSourceManagerWithOpenStream(
+            "live-stream-1",
+            CreateLiveStream(utcNow.AddSeconds(-30), utcNow.AddSeconds(-30)));
+        await using var sessionManager = CreateSessionManager(mediaSourceManager.Object);
+
+        await sessionManager.ReconcileOrphanedLiveStreamsAsync(utcNow);
+
+        mediaSourceManager.Verify(m => m.ForceCloseLiveStream(It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ReconcileOrphanedLiveStreams_KeepsStreamWithRecentConsumerActivity()
+    {
+        var utcNow = new DateTime(2026, 12, 30, 16, 0, 0, DateTimeKind.Utc);
+        var mediaSourceManager = CreateMediaSourceManagerWithOpenStream(
+            "live-stream-1",
+            CreateLiveStream(utcNow.AddHours(-2), utcNow.AddSeconds(-30)));
+        await using var sessionManager = CreateSessionManager(mediaSourceManager.Object);
+
+        await sessionManager.ReconcileOrphanedLiveStreamsAsync(utcNow);
+
+        mediaSourceManager.Verify(m => m.ForceCloseLiveStream(It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ReconcileOrphanedLiveStreams_KeepsStreamHeldByRecording()
+    {
+        var utcNow = new DateTime(2026, 12, 30, 16, 0, 0, DateTimeKind.Utc);
+        var liveStream = CreateLiveStream(utcNow.AddHours(-2), utcNow.AddHours(-2));
+        liveStream.SetupGet(s => s.RecordingConsumerCount).Returns(1);
+        var mediaSourceManager = CreateMediaSourceManagerWithOpenStream("live-stream-1", liveStream);
+        await using var sessionManager = CreateSessionManager(mediaSourceManager.Object);
+
+        await sessionManager.ReconcileOrphanedLiveStreamsAsync(utcNow);
+
+        mediaSourceManager.Verify(m => m.ForceCloseLiveStream(It.IsAny<string>()), Times.Never);
+    }
+
+    private static Mock<ILiveStream> CreateLiveStream(DateTime dateOpened, DateTime lastConsumerActivityUtc)
+    {
+        var liveStream = new Mock<ILiveStream>();
+        liveStream.SetupGet(s => s.DateOpened).Returns(dateOpened);
+        liveStream.SetupGet(s => s.LastConsumerActivityUtc).Returns(lastConsumerActivityUtc);
+        liveStream.SetupGet(s => s.ConsumerCount).Returns(1);
+        liveStream.SetupGet(s => s.RecordingConsumerCount).Returns(0);
+        liveStream.SetupGet(s => s.ChannelId).Returns(Guid.NewGuid());
+        return liveStream;
+    }
+
+    private static Mock<IMediaSourceManager> CreateMediaSourceManagerWithOpenStream(string liveStreamId, Mock<ILiveStream> liveStream)
+    {
+        var mediaSourceManager = new Mock<IMediaSourceManager>();
+        mediaSourceManager.Setup(m => m.GetOpenLiveStreams())
+            .Returns(new Dictionary<string, ILiveStream> { [liveStreamId] = liveStream.Object });
+        mediaSourceManager.Setup(m => m.ForceCloseLiveStream(It.IsAny<string>()))
+            .Returns(Task.CompletedTask);
+        return mediaSourceManager;
+    }
+
     private static Emby.Server.Implementations.Session.SessionManager CreateSessionManager(params User[] users)
+        => CreateSessionManager(Mock.Of<IMediaSourceManager>(), users);
+
+    private static Emby.Server.Implementations.Session.SessionManager CreateSessionManager(IMediaSourceManager mediaSourceManager, params User[] users)
     {
         var userManager = new Mock<IUserManager>();
         foreach (var user in users)
@@ -237,7 +338,7 @@ public class SessionManagerTests
             Mock.Of<IImageProcessor>(),
             Mock.Of<IServerApplicationHost>(),
             Mock.Of<IDeviceManager>(),
-            Mock.Of<IMediaSourceManager>(),
+            mediaSourceManager,
             Mock.Of<IHostApplicationLifetime>());
     }
 
