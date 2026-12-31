@@ -1,6 +1,17 @@
-# Test image: server built from this checkout, layered onto the official
-# unstable image so ffmpeg, the web UI, and the runtime layout match the
-# master-based image. Only the server binaries are replaced.
+# Test image: server built from this checkout, layered onto the LinuxServer.io
+# nightly image so the deployment shape matches production (s6-overlay,
+# PUID/PGID user mapping, /config layout, jellyfin-ffmpeg, web UI).
+# The nightly tag tracks Jellyfin's unstable apt repo, i.e. master builds,
+# which matches this branch (13.0.0-dev, net11.0); the stable "latest" web UI
+# would be too old for this server.
+#
+# LinuxServer layout (verified against linuxserver/docker-jellyfin nightly
+# branch and jellyfin/jellyfin-packaging debian rules):
+#   server tree   /usr/lib/jellyfin/bin   (/usr/bin/jellyfin symlinks to it)
+#   web UI        /usr/share/jellyfin/web (JELLYFIN_WEB_DIR, untouched)
+#   ffmpeg        /usr/lib/jellyfin-ffmpeg/ffmpeg (untouched)
+#   s6 service    svc-jellyfin runs /usr/bin/jellyfin as user abc
+# Only the server tree is replaced wholesale; everything else is preserved.
 FROM mcr.microsoft.com/dotnet/sdk:11.0 AS server
 WORKDIR /src
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
@@ -12,11 +23,18 @@ RUN dotnet publish Jellyfin.Server \
       --self-contained \
       --runtime linux-x64 \
       -p:DebugSymbols=false \
-      -p:DebugType=none
+      -p:DebugType=none \
+ && rm -f /server/libcoreclrtraceptprovider.so
 
-FROM jellyfin/jellyfin:unstable
-# Preserve the bundled web UI while replacing the server tree wholesale,
-# so no stale server files from the base image survive.
-RUN mv /jellyfin/jellyfin-web /tmp/jellyfin-web && rm -rf /jellyfin
-COPY --from=server /server /jellyfin
-RUN mv /tmp/jellyfin-web /jellyfin/jellyfin-web
+FROM lscr.io/linuxserver/jellyfin:nightly
+# Fail loudly if the upstream layout ever moves, instead of silently
+# shipping an image that still runs the stock server.
+RUN test -x /usr/lib/jellyfin/bin/jellyfin \
+ && test -L /usr/bin/jellyfin \
+ && test -d /usr/share/jellyfin/web \
+ && test -x /usr/lib/jellyfin-ffmpeg/ffmpeg \
+ && test -f /etc/s6-overlay/s6-rc.d/svc-jellyfin/run \
+ && rm -rf /usr/lib/jellyfin/bin
+COPY --from=server /server /usr/lib/jellyfin/bin
+RUN chmod 755 /usr/lib/jellyfin/bin/jellyfin \
+ && test -x /usr/bin/jellyfin
